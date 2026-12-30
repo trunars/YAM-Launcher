@@ -17,6 +17,12 @@
         <intent>
             <action android:name="android.intent.action.MAIN" />
         </intent>
+        <intent>
+            <action android:name="neth.iecal.curbox.api.BIND" />
+        </intent>
+        <intent>
+            <action android:name="neth.iecal.curbox.api.REQUEST_PERMISSION" />
+        </intent>
     </queries>
 
     <application
@@ -29,7 +35,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.YamLauncher"
-        tools:targetApi="35">
+        tools:targetApi="37">
         <activity
             android:name=".settings.SettingsActivity"
             android:exported="false"

@@ -43,9 +43,9 @@ import android.os.Looper
 import android.os.UserHandle
 import android.provider.AlarmClock
 import android.provider.ContactsContract
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
-import android.util.Log
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -62,7 +62,6 @@ import android.widget.Toast
 import android.widget.ViewSwitcher
 import androidx.appcompat.widget.AppCompatButton
 import androidx.activity.OnBackPressedCallback
-import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.edit
@@ -71,17 +70,19 @@ import androidx.core.database.getStringOrNull
 import androidx.core.view.ViewCompat
 import androidx.core.view.isVisible
 import androidx.core.view.marginLeft
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import androidx.preference.PreferenceManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.textfield.TextInputEditText
 import eu.ottop.yamlauncher.databinding.ActivityMainBinding
 import eu.ottop.yamlauncher.settings.SettingsActivity
+import eu.ottop.yamlauncher.settings.ShortcutSetting
 import eu.ottop.yamlauncher.settings.SharedPreferenceManager
 import eu.ottop.yamlauncher.tasks.BatteryReceiver
+import eu.ottop.yamlauncher.tasks.NotificationEventBus
 import eu.ottop.yamlauncher.tasks.NotificationListener
 import eu.ottop.yamlauncher.tasks.ScreenLockService
 import eu.ottop.yamlauncher.utils.Animations
@@ -90,6 +91,7 @@ import eu.ottop.yamlauncher.utils.AppMenuLinearLayoutManager
 import eu.ottop.yamlauncher.utils.AppNameResolver
 import eu.ottop.yamlauncher.utils.AppUtils
 import eu.ottop.yamlauncher.utils.BiometricUtils
+import eu.ottop.yamlauncher.utils.CurboxApiClient
 import eu.ottop.yamlauncher.utils.GestureUtils
 import eu.ottop.yamlauncher.utils.Logger
 import eu.ottop.yamlauncher.utils.PermissionUtils
@@ -115,7 +117,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
      * These correspond to TextViews in the layout that can be configured to launch apps or contacts.
      */
     companion object {
-        private val SHORTCUT_IDS = listOf(
+        val SHORTCUT_IDS = listOf(
             R.id.app1, R.id.app2, R.id.app3, R.id.app4, R.id.app5,
             R.id.app6, R.id.app7, R.id.app8, R.id.app9, R.id.app10,
             R.id.app11, R.id.app12, R.id.app13, R.id.app14, R.id.app15
@@ -124,6 +126,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     /** Handles weather data fetching and temperature display */
     private lateinit var weatherSystem: WeatherSystem
+    /** Reads today's screen time from Curbox's local API. */
+    private lateinit var curboxApiClient: CurboxApiClient
     /** Utilities for launching apps and managing installed applications */
     private lateinit var appUtils: AppUtils
     /** Manages biometric authentication for locked settings */
@@ -168,13 +172,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var preferences: SharedPreferences
 
     private var isBatteryReceiverRegistered = false
-    private var isNotificationReceiverRegistered = false
+    private var notificationCollectionJob: Job? = null
     private var isSearchActive = false
     private var isInitialOpen = false
     private var canLaunchShortcut = true
     private var showHidden = false
     private var searchJob: Job? = null
     private var isResettingSearch = false
+    private var isDrawerOpen = false
 
     private data class AppSearchEntry(
         val item: Triple<LauncherActivityInfo, UserHandle, Int>,
@@ -219,6 +224,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private lateinit var clockApp: Pair<LauncherActivityInfo?, Int?>
     private lateinit var dateApp: Pair<LauncherActivityInfo?, Int?>
+    private lateinit var weatherApp: Pair<LauncherActivityInfo?, Int?>
 
     private lateinit var leftSwipeActivity: Pair<LauncherActivityInfo?, Int?>
     private lateinit var rightSwipeActivity: Pair<LauncherActivityInfo?, Int?>
@@ -226,6 +232,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private lateinit var gestureDetector: GestureDetector
     private lateinit var shortcutGestureDetector: GestureDetector
+    private lateinit var dateGestureDetector: GestureDetector
 
     var returnAllowed = true
 
@@ -238,10 +245,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
      */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
         biometricUtils = BiometricUtils(this)
         setSupportActionBar(null)
+
+        // Apply the background and orientation before `setContentView` so the very
+        // first frame already matches the user's configuration. Setting them
+        // after inflation caused a visible flash and a relayout once the
+        // decoration was repainted.
+        val earlyPrefs = SharedPreferenceManager(this)
+        if (earlyPrefs.isAutoRotationBlocked()) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        }
+        UIUtils(this).setBackground(window, applyHomescreenDarkening = true)
+
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
 
         setMainVariables()
 
@@ -253,12 +271,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         setHomeListeners()
 
-        // Task to update the app menu every 5 seconds to detect newly installed/removed apps
+        // Task to update the app menu every 5 seconds to detect newly installed/removed apps.
+        // The first launch already populates `installedApps` via `setupApps()`; the initial
+        // tick would only re-do that work and trigger an early alphabet-index shift, so we
+        // skip it to avoid a post-launch layout shift.
         lifecycleScope.launch {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {
-                    refreshAppMenu()
                     delay(5000)
+                    refreshAppMenu()
                 }
             }
         }
@@ -269,6 +290,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 while (true) {
                     updateWeather()
                     delay(sharedPreferenceManager.getWeatherUpdateIntervalMs())
+                }
+            }
+        }
+
+        lifecycleScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    updateScreenTime()
+                    delay(60_000)
                 }
             }
         }
@@ -294,6 +324,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         logger.i("MainActivity", "MainActivity started")
 
         weatherSystem = WeatherSystem(this@MainActivity)
+        curboxApiClient = CurboxApiClient(this@MainActivity) {
+            lifecycleScope.launch { updateScreenTime() }
+        }
         appUtils = AppUtils(this@MainActivity, launcherApps)
         uiUtils = UIUtils(this@MainActivity)
         gestureUtils = GestureUtils(this@MainActivity)
@@ -302,6 +335,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         gestureDetector = GestureDetector(this, GestureListener())
         shortcutGestureDetector = GestureDetector(this, TextGestureListener())
+        dateGestureDetector = GestureDetector(this, DateGestureListener())
 
         clock = binding.textClock
 
@@ -309,7 +343,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         dateText = binding.textDate
 
-        dateElements = mutableListOf(dateText.format12Hour.toString(), dateText.format24Hour.toString(), "", "")
+        dateElements = mutableListOf(dateText.format12Hour.toString(), dateText.format24Hour.toString(), "", "", "")
 
         menuTitle = binding.menuTitle
 
@@ -335,18 +369,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         SHORTCUT_IDS.forEachIndexed { index, shortcutId ->
             val textView = findViewById<TextView>(shortcutId)
 
-            if (index >= shortcutNo!!) {
+            if (index >= shortcutNo) {
                 textView.visibility = View.GONE
             } else {
                 textView.visibility = View.VISIBLE
 
-                val savedView = sharedPreferenceManager.getShortcut(index)
+                val savedView = sharedPreferenceManager.getShortcutSetting(index)
 
                 textView.setCompoundDrawablesWithIntrinsicBounds(ResourcesCompat.getDrawable(resources, R.drawable.ic_empty, null), null, null, null)
 
                 shortcutListeners(index, textView, savedView)
 
-                if (savedView?.get(1) != "e") {
+                if (savedView != null) {
                     setShortcutSetup(textView, savedView)
                 } else {
                     unsetShortcutSetup(textView)
@@ -358,7 +392,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun shortcutListeners(index: Int, textView: TextView, savedView: List<String>?) {
+    private fun shortcutListeners(index: Int, textView: TextView, savedView: ShortcutSetting?) {
         // Don't go to settings on long click, but keep other gestures functional
         textView.setOnTouchListener { _, event ->
             shortcutGestureDetector.onTouchEvent(event)
@@ -384,7 +418,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private fun launchShortcutSelection(index: Int, textView: TextView, savedView: List<String>?): Boolean {
+    private fun launchShortcutSelection(index: Int, textView: TextView, savedView: ShortcutSetting?): Boolean {
 
         if (!sharedPreferenceManager.areShortcutsLocked()) {
             uiUtils.setMenuTitleAlignment(menuTitle)
@@ -430,25 +464,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 val imm =
                     getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
                 imm.hideSoftInputFromWindow(menuTitle.windowToken, 0)
-                val savedView = sharedPreferenceManager.getShortcut(index)
-                textView.text = menuTitle.text
-                try {
-                    sharedPreferenceManager.setShortcut(
-                        index,
-                        textView.text,
-                        savedView!![0],
-                        savedView[1].toInt(),
-                        savedView.getOrNull(3)?.toBoolean() ?: false
-                    )
-                } catch (_: NumberFormatException) {
-                    sharedPreferenceManager.setShortcut(
-                        index,
-                        textView.text,
-                        savedView!![0],
-                        0,
-                        savedView.getOrNull(3)?.toBoolean() ?: false
-                    )
+                val savedView = sharedPreferenceManager.getShortcutSetting(index)
+                if (savedView == null) {
+                    logger.w("MainActivity", "Cannot rename an invalid shortcut at index $index")
+                    unsetShortcutSetup(textView)
+                    return@setOnEditorActionListener true
                 }
+                textView.text = menuTitle.text
+                sharedPreferenceManager.setShortcut(
+                    index,
+                    textView.text,
+                    savedView.componentName,
+                    savedView.profile,
+                    savedView.isContact
+                )
                 backToHome()
                 return@setOnEditorActionListener true
             }
@@ -456,7 +485,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private fun toAppMenu() {
+    private fun toAppMenu(showKeyboard: Boolean = false) {
         uiUtils.setContactsVisibility(searchSwitcher, binding.searchLayout, binding.searchReplacement)
 
         try {
@@ -474,13 +503,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         } catch (e: Exception) {
             logger.w("MainActivity", "Error in toAppMenu: ${e.message}")
         }
+        isDrawerOpen = true
         animations.showApps(binding.homeView, binding.appView)
         animations.backgroundIn(this@MainActivity)
-        if (sharedPreferenceManager.isAutoKeyboardEnabled()) {
-            isInitialOpen = true
-            val imm =
-                getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+
+        val shouldShowKeyboard = showKeyboard || sharedPreferenceManager.isAutoKeyboardEnabled()
+        if (shouldShowKeyboard) {
+            if (!showKeyboard) isInitialOpen = true
             searchView.requestFocus()
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
             imm.showSoftInput(searchView, InputMethodManager.SHOW_IMPLICIT)
         }
     }
@@ -498,27 +529,24 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private fun setShortcutSetup(textView: TextView, savedView: List<String>?) {
-        textView.text = savedView?.getOrNull(2) ?: getString(R.string.shortcut_default)
+    private fun setShortcutSetup(textView: TextView, savedView: ShortcutSetting) {
+        textView.text = savedView.label.ifBlank { getString(R.string.shortcut_default) }
 
-        if (savedView?.getOrNull(3)?.toBoolean() == true) {
-            val contactId = savedView.getOrNull(1)?.toIntOrNull()
-            if (contactId != null) {
-                setShortcutContactListeners(textView, contactId)
-            }
+        if (savedView.isContact) {
+            setShortcutContactListeners(textView, savedView.profile)
             return
         }
 
-        if (savedView?.getOrNull(1) != "0") {
+        if (savedView.profile != 0) {
             textView.setCompoundDrawablesWithIntrinsicBounds(ResourcesCompat.getDrawable(resources, R.drawable.ic_work_app, null), null, null, null)
         }
 
         setShortcutListeners(textView, savedView)
     }
 
-    private fun setShortcutListeners(textView: TextView, savedView: List<String>?) {
+    private fun setShortcutListeners(textView: TextView, savedView: ShortcutSetting) {
         textView.setOnClickListener {
-            if (savedView != null && canLaunchShortcut) {
+            if (canLaunchShortcut) {
                 val profileIndex = validateProfileIndex(savedView) ?: return@setOnClickListener
                 val componentName = resolveComponentName(savedView, profileIndex) ?: return@setOnClickListener
                 // Double-check profile is valid before access
@@ -532,9 +560,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private fun validateProfileIndex(savedView: List<String>): Int? {
-        val profileIndex = savedView.getOrNull(1)?.toIntOrNull()
-        if (profileIndex == null || profileIndex !in launcherApps.profiles.indices) {
+    private fun validateProfileIndex(savedView: ShortcutSetting): Int? {
+        val profileIndex = savedView.profile
+        if (profileIndex !in launcherApps.profiles.indices) {
             logger.w("MainActivity", "Failed to launch shortcut: invalid profile index")
             Toast.makeText(this, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
             return null
@@ -542,11 +570,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         return profileIndex
     }
 
-    private fun resolveComponentName(savedView: List<String>, profileIndex: Int): ComponentName? {
+    private fun resolveComponentName(savedView: ShortcutSetting, profileIndex: Int): ComponentName? {
         val userHandle = launcherApps.profiles[profileIndex]
-        val componentString = savedView.getOrNull(0)
+        val componentString = savedView.componentName
 
-        if (componentString.isNullOrEmpty()) {
+        if (componentString.isEmpty()) {
             logger.w("MainActivity", "Failed to launch shortcut: empty component")
             Toast.makeText(this, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
             return null
@@ -593,14 +621,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun setPreferences() {
-        if (sharedPreferenceManager.isAutoRotationBlocked()) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
-        } else {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
-
-        uiUtils.setBackground(window, applyHomescreenDarkening = true)
-
+        // Orientation and window background are set in onCreate before
+        // setContentView so the first frame already reflects the user's prefs.
         val typeface = uiUtils.resolveTypeface()
         uiUtils.setTextFont(binding.homeView, typeface)
         uiUtils.setFont(searchView, typeface)
@@ -623,12 +645,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         uiUtils.setShortcutsSpacing(binding.homeView)
 
-        // This didn't work and somehow delaying it by 0 makes it work
-        handler.postDelayed({
-            uiUtils.setStatusBar(window)
-            uiUtils.setMenuItemColors(searchView)
-            uiUtils.setMenuItemColors(menuTitle, "A9")
-        }, 100)
+        uiUtils.setStatusBar(window)
+        uiUtils.setMenuItemColors(searchView)
+        uiUtils.setMenuItemColors(menuTitle, "A9")
 
         clockApp = gestureUtils.getSwipeInfo(launcherApps, "clock")
         dateApp = gestureUtils.getSwipeInfo(launcherApps, "date")
@@ -636,6 +655,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         leftSwipeActivity = gestureUtils.getSwipeInfo(launcherApps, "left")
         rightSwipeActivity = gestureUtils.getSwipeInfo(launcherApps, "right")
         doubleTapApp = gestureUtils.getSwipeInfo(launcherApps, "doubleTap")
+        weatherApp = gestureUtils.getSwipeInfo(launcherApps, "weather")
 
         swipeThreshold = sharedPreferenceManager.getSwipeThreshold()
         swipeVelocityThreshold = sharedPreferenceManager.getSwipeVelocity()
@@ -653,6 +673,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         preferences.registerOnSharedPreferenceChangeListener(this)
 
         binding.homeView.setOnTouchListener { _, event ->
+            if (isDrawerOpen || animations.isInAnim) {
+                return@setOnTouchListener false
+            }
             super.onTouchEvent(event)
             gestureDetector.onTouchEvent(event)
             true
@@ -669,58 +692,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
 
-        clock.setOnClickListener { _ ->
+        clock.setOnClickListener {
             if (sharedPreferenceManager.isClockGestureEnabled()) {
-                if (sharedPreferenceManager.isGestureEnabled("clock") && clockApp.first != null && clockApp.second != null) {
-                    try {
-                        launcherApps.startMainActivity(clockApp.first!!.componentName, launcherApps.profiles[clockApp.second!!], null, null)
-                    } catch (e: Exception) {
-                        logger.e("MainActivity", "Failed to launch clock gesture app", e)
-                        Toast.makeText(this@MainActivity, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
-                    }
-                } else {
+                handleLaunchOrFallback(clockApp, "clock") {
                     val intent = Intent(AlarmClock.ACTION_SHOW_ALARMS)
-                    if (intent.resolveActivity(packageManager) != null) {
-                        startActivity(intent)
-                    }
+                    if (intent.resolveActivity(packageManager) != null) startActivity(intent)
                 }
             }
         }
 
-        dateText.setOnClickListener { _ ->
-            if (sharedPreferenceManager.isDateGestureEnabled()) {
-
-                if (sharedPreferenceManager.isGestureEnabled("date") && dateApp.first != null && dateApp.second != null) {
-                    try {
-                        launcherApps.startMainActivity(dateApp.first!!.componentName, launcherApps.profiles[dateApp.second!!], null, null)
-                    } catch (e: Exception) {
-                        logger.e("MainActivity", "Failed to launch date gesture app", e)
-                        Toast.makeText(this@MainActivity, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
-                    }
-                } else {
-                    try {
-                        startActivity(
-                            Intent(
-                                Intent.makeMainSelectorActivity(
-                                    Intent.ACTION_MAIN,
-                                    Intent.CATEGORY_APP_CALENDAR
-                                )
-                            )
-                        )
-                    } catch (e: ActivityNotFoundException) {
-                        logger.w("MainActivity", "No calendar app found when clicking date")
-                        Toast.makeText(this, getString(R.string.no_calendar_app), Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-        }
+        dateText.setOnTouchListener { _, event -> dateGestureDetector.onTouchEvent(event) }
 
         clock.setOnLongClickListener { _ ->
-            trySettings()
-            true
-        }
-
-        dateText.setOnLongClickListener { _ ->
             trySettings()
             true
         }
@@ -741,6 +724,112 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 backToHome()
             }
         })
+    }
+
+    /**
+     * Attempts to launch the configured gesture app, falling back to a default action if
+     * the gesture isn't configured or the launch fails.
+     */
+    private fun handleLaunchOrFallback(
+        target: Pair<LauncherActivityInfo?, Int?>,
+        gestureKey: String,
+        fallback: () -> Unit,
+        requireGestureEnabled: Boolean = true
+    ) {
+        val (activity, profileIndex) = target
+        if (
+            (!requireGestureEnabled || sharedPreferenceManager.isGestureEnabled(gestureKey)) &&
+            activity != null &&
+            profileIndex != null &&
+            profileIndex in launcherApps.profiles.indices
+        ) {
+            try {
+                launcherApps.startMainActivity(activity.componentName, launcherApps.profiles[profileIndex], null, null)
+            } catch (e: SecurityException) {
+                try {
+                    val intent = Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_LAUNCHER)
+                        component = activity.componentName
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    startActivity(intent)
+                } catch (e2: Exception) {
+                    logger.e("MainActivity", "Failed to launch $gestureKey gesture app via Intent fallback", e2)
+                    Toast.makeText(this, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                logger.e("MainActivity", "Failed to launch $gestureKey gesture app", e)
+                Toast.makeText(this, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            fallback()
+        }
+    }
+
+    private enum class DateSection { WEATHER, BATTERY }
+
+    /** Finds the logical section under a tap, including sections that wrap to another line. */
+    private fun dateSectionAt(event: MotionEvent): DateSection? {
+        val layout = dateText.layout ?: return null
+        if (layout.lineCount == 0) return null
+
+        val vertical = (event.y - dateText.totalPaddingTop).toInt()
+            .coerceIn(0, (layout.height - 1).coerceAtLeast(0))
+        val line = layout.getLineForVertical(vertical)
+        val offset = layout.getOffsetForHorizontal(
+            line,
+            event.x - dateText.totalPaddingLeft
+        )
+        val rendered = dateText.text?.toString().orEmpty()
+        var cursor = 0
+
+        // The rendered date/time is followed by each non-empty dynamic section.
+        val sections = listOf(
+            DateSection.WEATHER to dateElements[2],
+            DateSection.BATTERY to dateElements[3]
+        ).filter { it.second.isNotEmpty() }
+        for ((section, value) in sections) {
+            val separatorStart = rendered.indexOf(" | ", cursor)
+            if (separatorStart < 0) return null
+            val start = separatorStart + 3
+            val end = (start + value.length).coerceAtMost(rendered.length)
+            if (offset in start until end) return section
+            cursor = end
+        }
+        return null
+    }
+
+    private fun openDateApp() {
+        if (!sharedPreferenceManager.isDateGestureEnabled()) return
+        handleLaunchOrFallback(dateApp, "date") {
+            try {
+                startActivity(Intent(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR)))
+            } catch (_: ActivityNotFoundException) {
+                logger.w("MainActivity", "No calendar app found when clicking date")
+                Toast.makeText(this, getString(R.string.no_calendar_app), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun openWeatherApp() {
+        handleLaunchOrFallback(weatherApp, "weather", {
+            val intent = Intent(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_WEATHER))
+            if (intent.resolveActivity(packageManager) != null) {
+                startActivity(intent)
+            } else {
+                Toast.makeText(this, getString(R.string.no_weather_app), Toast.LENGTH_SHORT).show()
+            }
+        }, requireGestureEnabled = false)
+    }
+
+    private fun openBatterySettings() {
+        val intent = Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS)
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            logger.w("MainActivity", "No battery settings activity found")
+            Toast.makeText(this, getString(R.string.unable_to_launch_settings), Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun trySettings() {
@@ -854,6 +943,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
             "clockEnabled" -> uiUtils.setClockVisibility(clock)
             "dateEnabled" -> uiUtils.setDateVisibility(dateText)
+            "screenTimeEnabled" -> lifecycleScope.launch { updateScreenTime() }
             "searchEnabled" -> uiUtils.setSearchVisibility(searchView, binding.searchLayout, binding.searchReplacement)
             "barVisibility" -> uiUtils.setStatusBar(window)
 
@@ -878,6 +968,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
             "clockSwipe", "clockSwipeApp" -> clockApp = gestureUtils.getSwipeInfo(launcherApps, "clock")
             "dateSwipe", "dateSwipeApp" -> dateApp = gestureUtils.getSwipeInfo(launcherApps, "date")
+            "weatherSwipeApp" -> weatherApp = gestureUtils.getSwipeInfo(launcherApps, "weather")
             "leftSwipe", "leftSwipeApp" -> leftSwipeActivity = gestureUtils.getSwipeInfo(launcherApps, "left")
             "rightSwipe", "rightSwipeApp" -> rightSwipeActivity = gestureUtils.getSwipeInfo(launcherApps, "right")
             "doubleTapAction", "doubleTapSwipeApp" -> doubleTapApp = gestureUtils.getSwipeInfo(launcherApps, "doubleTap")
@@ -945,31 +1036,34 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         0 = 12h time
         1 = 24h time
         2 = Weather
-        3 = Battery level*/
+        3 = Battery level
+        4 = Screen time*/
         dateElements[index] = value
-        dateText.format12Hour = "${dateElements[0]}${stringUtils.addStartTextIfNotEmpty(dateElements[2], " | ")}${
-            stringUtils.addStartTextIfNotEmpty(
-                dateElements[3],
-                " | "
-            )
-        }"
-        dateText.format24Hour = "${dateElements[1]}${stringUtils.addStartTextIfNotEmpty(dateElements[2], " | ")}${
-            stringUtils.addStartTextIfNotEmpty(
-                dateElements[3],
-                " | "
-            )
-        }"
+        dateText.format12Hour = buildDateLine(0)
+        dateText.format24Hour = buildDateLine(1)
+    }
+
+    private fun buildDateLine(dateIndex: Int): String {
+        val dateFormat = dateElements[dateIndex]
+        val extraText = listOf(dateElements[2], dateElements[3], dateElements[4])
+            .filter { it.isNotEmpty() }
+            .joinToString(" | ")
+            .replace("'", "''")
+
+        // TextClock treats its value as a date/time pattern. Quote dynamic text so letters such
+        // as the h and m in "2h 20m" are displayed literally instead of being reformatted.
+        return if (extraText.isEmpty()) dateFormat else "$dateFormat' | $extraText'"
     }
 
     fun backToHome(animSpeed: Long = sharedPreferenceManager.getAnimationSpeed()) {
         canLaunchShortcut = true
         showHidden = false
+        isDrawerOpen = false
 
-        // Clear search immediately to prevent race conditions
         searchJob?.cancel()
         isResettingSearch = true
         searchView.setText(R.string.empty)
-        isResettingSearch = false  // Unblock immediately after programmatic setText
+        isResettingSearch = false
         isSearchActive = false
 
         closeKeyboard()
@@ -980,11 +1074,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         handler.postDelayed({
             try {
                 appMenuLinearLayoutManager.setScrollEnabled(true)
-                currentFilteredApps = installedApps
-                // Explicitly reset adapter to show full list
-                lifecycleScope.launch {
-                    updateMenu(installedApps)
-                    refreshAppMenu()
+                if (::installedApps.isInitialized) {
+                    currentFilteredApps = installedApps
+                    // Explicitly reset adapter to show full list
+                    lifecycleScope.launch {
+                        updateMenu(installedApps)
+                        refreshAppMenu()
+                    }
                 }
             } catch (e: Exception) {
                 logger.w("MainActivity", "Error in backToHome handler: ${e.message}")
@@ -1001,7 +1097,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     suspend fun refreshAppMenu() {
         try {
             // Don't reset app menu while under a search
-            if (!isSearchActive) {
+            if (!isSearchActive && ::installedApps.isInitialized) {
                 val updatedApps = appUtils.getInstalledApps(showHidden)
                 // Use structural equality check and atomic update pattern
                 if (installedApps.isEmpty() || !listsEqual(installedApps, updatedApps)) {
@@ -1069,6 +1165,31 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private suspend fun updateScreenTime() {
+        if (!sharedPreferenceManager.isScreenTimeEnabled()) {
+            curboxApiClient.disconnect()
+            modifyDate("", 4)
+            return
+        }
+
+        if (!curboxApiClient.connect()) {
+            modifyDate("", 4)
+            return
+        }
+
+        val minutes = curboxApiClient.getTodayScreenTimeMinutes()
+        if (minutes == null) {
+            modifyDate("", 4)
+            return
+        }
+        val duration = if (minutes >= 60) {
+            getString(R.string.screen_time_hours_minutes, minutes / 60, minutes % 60)
+        } else {
+            getString(R.string.screen_time_minutes, minutes)
+        }
+        modifyDate(getString(R.string.screen_time_display, duration), 4)
+    }
+
     private fun setupApps() {
         lifecycleScope.launch(Dispatchers.Default) {
             installedApps = appUtils.getInstalledApps()
@@ -1120,22 +1241,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun buildAlphabetIndexLetters(apps: List<Triple<LauncherActivityInfo, UserHandle, Int>>): Set<String> {
-        val availableLetters = mutableSetOf<String>()
-        for (app in apps) {
-            try {
-                val name = sharedPreferenceManager.getAppName(
-                    app.first.componentName.flattenToString(),
-                    app.third,
-                    AppNameResolver.resolveBaseLabel(this, app.first)
-                ).toString()
-                if (name.isNotEmpty()) {
-                    availableLetters.add(getAlphabetIndexKey(name))
-                }
-            } catch (e: Exception) {
-                logger.w("MainActivity", "Error getting app name for alphabet index: ${app.first.componentName.packageName}")
-            }
+        if (appSearchIndexDirty || appSearchIndex.size != apps.size) {
+            appSearchIndex = buildAppSearchIndex(apps)
+            appSearchIndexDirty = false
         }
-        return availableLetters
+        return appSearchIndex.asSequence()
+            .map { getAlphabetIndexKey(it.cleaned) }
+            .filter { it.isNotEmpty() }
+            .toSet()
     }
 
     private fun getAlphabetIndexKey(name: String): String {
@@ -1150,42 +1263,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val layoutParams = alphabetIndex.layoutParams as android.widget.FrameLayout.LayoutParams
 
         when (position) {
-            "left" -> {
-                layoutParams.gravity = android.view.Gravity.START
-            }
-            "right" -> {
-                layoutParams.gravity = android.view.Gravity.END
-            }
+            "left" -> layoutParams.gravity = android.view.Gravity.START
+            "right" -> layoutParams.gravity = android.view.Gravity.END
         }
         alphabetIndex.layoutParams = layoutParams
     }
 
     private fun scrollToLetter(letter: String, apps: List<Triple<LauncherActivityInfo, UserHandle, Int>>) {
-        val targetLetter = if (letter == "#") null else letter
-
-        var targetPosition = -1
-        for (i in apps.indices) {
-            val app = apps.getOrNull(i) ?: continue
-            try {
-                val name = sharedPreferenceManager.getAppName(
-                    app.first.componentName.flattenToString(),
-                    app.third,
-                    AppNameResolver.resolveBaseLabel(this, app.first)
-                ).toString()
-
-                val letterKey = getAlphabetIndexKey(name)
-                if (targetLetter == null) {
-                    if (letterKey == "#") {
-                        targetPosition = i
-                        break
-                    }
-                } else if (letterKey == targetLetter) {
-                    targetPosition = i
-                    break
-                }
-            } catch (e: Exception) {
-                logger.w("MainActivity", "Error in scrollToLetter for app at position $i")
-            }
+        if (appSearchIndexDirty || appSearchIndex.size != apps.size) {
+            appSearchIndex = buildAppSearchIndex(apps)
+            appSearchIndexDirty = false
+        }
+        val isNonLetter = letter == "#"
+        val targetPosition = appSearchIndex.indexOfFirst {
+            val key = getAlphabetIndexKey(it.cleaned)
+            if (isNonLetter) key == "#" else key == letter
         }
 
         if (targetPosition >= 0) {
@@ -1401,6 +1493,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val displayedChild = if (::menuView.isInitialized) menuView.displayedChild else 0
         when (displayedChild) {
             0 -> {
+                if (!::installedApps.isInitialized) return
                 val appsToFilter = installedApps
                 val result = withContext(Dispatchers.Default) {
                     getFilteredApps(cleanQuery, appsToFilter)
@@ -1557,32 +1650,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         searchView.setText(char)
         searchView.setSelection(searchView.text?.length ?: 0)
 
-        toAppMenuWithKeyboard()
-    }
-
-    private fun toAppMenuWithKeyboard() {
-        uiUtils.setContactsVisibility(searchSwitcher, binding.searchLayout, binding.searchReplacement)
-
-        try {
-            if (::appRecycler.isInitialized) {
-                appRecycler.scrollToPosition(0)
-            }
-            if (::menuView.isInitialized) {
-                menuView.displayedChild = 0
-            }
-            if (::searchSwitcher.isInitialized && searchSwitcher.isVisible && ::contactRecycler.isInitialized) {
-                contactRecycler.scrollToPosition(0)
-                setAppViewDetails()
-            }
-        } catch (e: Exception) {
-            logger.w("MainActivity", "Error in toAppMenuWithKeyboard: ${e.message}")
-        }
-        animations.showApps(binding.homeView, binding.appView)
-        animations.backgroundIn(this@MainActivity)
-
-        searchView.requestFocus()
-        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.showSoftInput(searchView, InputMethodManager.SHOW_IMPLICIT)
+        toAppMenu(showKeyboard = true)
     }
 
     override fun onDestroy() {
@@ -1593,40 +1661,34 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             unregisterNotificationReceiver()
             preferences.unregisterOnSharedPreferenceChangeListener(this)
             searchJob?.cancel()
+            curboxApiClient.disconnect()
         } catch (e: Exception) {
             logger.w("MainActivity", "Error during onDestroy cleanup: ${e.message}")
         }
         logger.i("MainActivity", "MainActivity destroyed")
+        Logger.getInstance(this).shutdown()
     }
 
     private fun registerNotificationReceiver() {
-        if (!isNotificationReceiverRegistered) {
+        if (notificationCollectionJob == null) {
             try {
-                val filter = android.content.IntentFilter(NotificationListener.ACTION_NOTIFICATIONS_CHANGED)
-                LocalBroadcastManager.getInstance(this).registerReceiver(notificationReceiver, filter)
-                isNotificationReceiverRegistered = true
+                notificationCollectionJob = lifecycleScope.launch {
+                    lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        NotificationEventBus.notificationsChanged.collect {
+                            updateNotificationDots()
+                        }
+                    }
+                }
             } catch (e: Exception) {
+                notificationCollectionJob = null
                 logger.w("MainActivity", "Failed to register notification receiver: ${e.message}")
             }
         }
     }
 
     private fun unregisterNotificationReceiver() {
-        if (isNotificationReceiverRegistered) {
-            try {
-                LocalBroadcastManager.getInstance(this).unregisterReceiver(notificationReceiver)
-                isNotificationReceiverRegistered = false
-            } catch (e: Exception) {
-                logger.w("MainActivity", "Failed to unregister notification receiver: ${e.message}")
-                isNotificationReceiverRegistered = false
-            }
-        }
-    }
-
-    private val notificationReceiver = object : android.content.BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            updateNotificationDots()
-        }
+        notificationCollectionJob?.cancel()
+        notificationCollectionJob = null
     }
 
     private fun updateNotificationDots() {
@@ -1641,48 +1703,28 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         val packagesWithNotifications = notificationListener.getPackagesWithNotifications()
-        val shortcuts = arrayOf(
-            R.id.app1, R.id.app2, R.id.app3, R.id.app4, R.id.app5,
-            R.id.app6, R.id.app7, R.id.app8, R.id.app9, R.id.app10,
-            R.id.app11, R.id.app12, R.id.app13, R.id.app14, R.id.app15
-        )
+        val textColor = sharedPreferenceManager.getTextColor()
 
-        for (i in shortcuts.indices) {
-            val textView = findViewById<TextView>(shortcuts[i])
+        for ((i, id) in SHORTCUT_IDS.withIndex()) {
+            val textView = findViewById<TextView>(id) ?: continue
             val savedView = sharedPreferenceManager.getShortcut(i)
 
-            if (savedView != null && savedView.getOrNull(3)?.toBoolean() != true) {
-                val componentName = savedView.getOrNull(0)
-                if (componentName != null && componentName != "e") {
-                    val packageName = if (componentName.contains("/")) {
-                        componentName.substringBefore("/")
-                    } else {
-                        componentName
-                    }
+            if (savedView == null || savedView.getOrNull(3)?.toBoolean() == true) continue
+            val componentName = savedView.getOrNull(0) ?: continue
+            if (componentName == "e") continue
 
-                    val hasNotification = packagesWithNotifications.contains(packageName)
-                    val dotDrawable = if (hasNotification) {
-                        ResourcesCompat.getDrawable(resources, R.drawable.notification_dot, null)
-                    } else {
-                        null
-                    }
+            val packageName = if (componentName.contains("/")) componentName.substringBefore("/") else componentName
+            val dotDrawable = if (packagesWithNotifications.contains(packageName)) {
+                ResourcesCompat.getDrawable(resources, R.drawable.notification_dot, null)?.mutate()
+            } else null
 
-                    // Guard against null tint calls
-                    if (dotDrawable != null) {
-                        try {
-                            dotDrawable.setTint(sharedPreferenceManager.getTextColor())
-                        } catch (_: Exception) {
-                            // Older Android versions may not support setTint
-                        }
-                    }
-                    textView.setCompoundDrawablesRelativeWithIntrinsicBounds(
-                        textView.compoundDrawablesRelative.getOrNull(0),
-                        null,
-                        dotDrawable,
-                        null
-                    )
-                }
-            }
+            dotDrawable?.setTint(textColor)
+            textView.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                textView.compoundDrawablesRelative.getOrNull(0),
+                null,
+                dotDrawable,
+                null
+            )
         }
     }
 
@@ -1823,18 +1865,34 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     override fun onAppInfo(appActivity: LauncherActivityInfo, userHandle: UserHandle) {
-        launcherApps.startAppDetailsActivity(
-            appActivity.componentName,
-            userHandle,
-            null,
-            null
-        )
+        try {
+            launcherApps.startAppDetailsActivity(
+                appActivity.componentName,
+                userHandle,
+                null,
+                null
+            )
+        } catch (e: SecurityException) {
+            try {
+                val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", appActivity.applicationInfo.packageName, null)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                startActivity(intent)
+            } catch (e2: Exception) {
+                logger.e("MainActivity", "Failed to open app details via Intent fallback", e2)
+                Toast.makeText(this, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            logger.e("MainActivity", "Failed to open app details", e)
+            Toast.makeText(this, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onUninstallApp(appActivity: LauncherActivityInfo, userHandle: UserHandle) {
         logger.i("MainActivity", "Uninstalling app: ${appActivity.applicationInfo.packageName}")
         val intent = Intent(Intent.ACTION_DELETE)
-        intent.data = Uri.parse("package:${appActivity.applicationInfo.packageName}")
+        intent.data = "package:${appActivity.applicationInfo.packageName}".toUri()
         intent.putExtra(Intent.EXTRA_USER, userHandle)
         startActivity(intent)
         returnAllowed = false
@@ -1888,7 +1946,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         editText.requestFocus()
 
         // Open keyboard
-        val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
             val imm =
                 getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -2005,7 +2062,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
      */
     open inner class GestureListener : GestureDetector.SimpleOnGestureListener() {
 
-        @RequiresApi(Build.VERSION_CODES.TIRAMISU)
         @SuppressLint("WrongConstant")
         override fun onFling(
             e1: MotionEvent?,
@@ -2028,10 +2084,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
                 // Swipe down
                 else if (deltaY > swipeThreshold && abs(velocityY) > swipeVelocityThreshold) {
-                    val statusBarService = getSystemService(STATUS_BAR_SERVICE)
-                    val statusBarManager: Class<*> = Class.forName("android.app.StatusBarManager")
-                    val expandMethod: Method = statusBarManager.getMethod("expandNotificationsPanel")
-                    expandMethod.invoke(statusBarService)
+                    try {
+                        val statusBarService = getSystemService(STATUS_BAR_SERVICE)
+                        val statusBarManager: Class<*> = Class.forName("android.app.StatusBarManager")
+                        val expandMethod: Method = statusBarManager.getMethod("expandNotificationsPanel")
+                        expandMethod.invoke(statusBarService)
+                    } catch (e: ReflectiveOperationException) {
+                        logger.w("MainActivity", "Unable to expand the notification panel: ${e.message}")
+                    } catch (e: SecurityException) {
+                        logger.w("MainActivity", "Notification panel access denied: ${e.message}")
+                    }
                 }
 
                 // Swipe left
@@ -2039,10 +2101,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                         "left"
                     )
                 ) {
-                    if (leftSwipeActivity.first != null && leftSwipeActivity.second != null && leftSwipeActivity.second!! in launcherApps.profiles.indices) {
+                    val (activity, profileIndex) = leftSwipeActivity
+                    if (activity != null && profileIndex != null && profileIndex in launcherApps.profiles.indices) {
                         canLaunchShortcut = false
                         try {
-                            appUtils.launchApp(leftSwipeActivity.first!!.componentName, launcherApps.profiles[leftSwipeActivity.second!!])
+                            appUtils.launchApp(activity.componentName, launcherApps.profiles[profileIndex])
                         } catch (e: Exception) {
                             logger.e("MainActivity", "Failed to launch left swipe app", e)
                             Toast.makeText(this@MainActivity, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
@@ -2059,10 +2122,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                         "right"
                     )
                 ) {
-                    if (rightSwipeActivity.first != null && rightSwipeActivity.second != null && rightSwipeActivity.second!! in launcherApps.profiles.indices) {
+                    val (activity, profileIndex) = rightSwipeActivity
+                    if (activity != null && profileIndex != null && profileIndex in launcherApps.profiles.indices) {
                         canLaunchShortcut = false
                         try {
-                            appUtils.launchApp(rightSwipeActivity.first!!.componentName, launcherApps.profiles[rightSwipeActivity.second!!])
+                            appUtils.launchApp(activity.componentName, launcherApps.profiles[profileIndex])
                         } catch (e: Exception) {
                             logger.e("MainActivity", "Failed to launch right swipe app", e)
                             Toast.makeText(this@MainActivity, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
@@ -2085,9 +2149,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             if (sharedPreferenceManager.isDoubleTapEnabled()) {
                 when (sharedPreferenceManager.getDoubleTapAction()) {
                     "app" -> {
-                        if (doubleTapApp.first != null && doubleTapApp.second != null && doubleTapApp.second!! in launcherApps.profiles.indices) {
+                        val (activity, profileIndex) = doubleTapApp
+                        if (activity != null && profileIndex != null && profileIndex in launcherApps.profiles.indices) {
                             try {
-                                appUtils.launchApp(doubleTapApp.first!!.componentName, launcherApps.profiles[doubleTapApp.second!!])
+                                appUtils.launchApp(activity.componentName, launcherApps.profiles[profileIndex])
                             } catch (e: Exception) {
                                 logger.e("MainActivity", "Failed to launch double tap app", e)
                                 Toast.makeText(this@MainActivity, getString(R.string.launch_error), Toast.LENGTH_SHORT).show()
@@ -2126,6 +2191,17 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     inner class TextGestureListener : GestureListener() {
         override fun onLongPress(e: MotionEvent) {
 
+        }
+    }
+
+    private inner class DateGestureListener : GestureListener() {
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            when (dateSectionAt(e)) {
+                DateSection.WEATHER -> openWeatherApp()
+                DateSection.BATTERY -> openBatterySettings()
+                null -> openDateApp()
+            }
+            return true
         }
     }
 

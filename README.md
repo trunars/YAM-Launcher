@@ -3,7 +3,7 @@
 </p>
 
 > [!NOTE]
-> GitHub suspended my personal account and the YAM Launcher repository. While both are back up, I've permanently moved all code hosting to Codeberg. The GitHub mirror remains available for browsing, but contributions (PRs, issues) happen on Codeberg only.
+> YAM Launcher's Git history has been a mess. First, we where at GitHub. Since my account got banned there, I moved all code hosting to Codeberg. Now, they introduced anti-AI rules in their ToS. I do not agree with that stance and am looking for a better alternative.
 # YAM Launcher
 
 YAM (Yet Another Minimalist) Launcher is a minimalist, open, customisable and text-based launcher for Android.
@@ -76,7 +76,7 @@ To fix (only if you want to enable the double tap to lock feature):
 
 ## Privacy
 
-Read the full privacy policy [here](https://codeberg.org/thomasboom/YAM-Launcher/src/branch/main/PrivacyPolicy.md).
+Read the full privacy policy [here](https://codeberg.org/thomasboom/YAM-Launcher/src/branch/main/PRIVACY_POLICY.md).
 
 No data leaves your device by default and no data is sent to the developer, ever. 
 
@@ -100,8 +100,7 @@ You can optionally enable accessibility services for YAM Launcher if you choose 
 
 [Codeberg (main)](https://codeberg.org/thomasboom/YAM-Launcher/)
 
-[GitHub (secondary, read-only)](https://github.com/ThomasNowProductions/YAM-Launcher/)
-
+[GitHub (mirror)](https://github.com/thomasboom/YAM-Launcher/)
 ## Support
 
 If YAM Launcher brings you joy, consider buying me a coffee:

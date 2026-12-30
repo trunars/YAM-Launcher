@@ -101,6 +101,14 @@
     <string name="custom_clock_gesture">Custom Clock</string>
     <string name="set_clock_app">Set Clock App</string>
 
+    <string name="screen_time">Screen Time</string>
+    <string name="show_screen_time">Show Screen Time</string>
+    <string name="screen_time_summary">Shows today’s screen time from Curbox</string>
+    <string name="curbox_not_installed">Curbox is not installed or does not support its local API</string>
+    <string name="screen_time_display">Screen time: %1$s</string>
+    <string name="screen_time_hours_minutes">%1$dh %2$dm</string>
+    <string name="screen_time_minutes">%1$dm</string>
+
     <string name="date">Date</string>
     <string name="show_date">Show Date</string>
     <string name="date_size">Date Size</string>
@@ -112,6 +120,8 @@
     <string name="set_calendar_app">Set Calendar App</string>
 
     <string name="weather">Weather</string>
+    <string name="set_weather_app">Set Weather App</string>
+    <string name="no_weather_app">No Weather app found</string>
     <string name="gps_location">GPS Location</string>
     <string name="latest_location">Latest GPS location</string>
     <string name="set_manual_location">Set Manual Location</string>
@@ -163,6 +173,8 @@
     <string name="app_alignment">App Alignment</string>
     <string name="app_size">App Size</string>
     <string name="app_spacing">App Spacing</string>
+    <string name="app_strict_click">Strict Text Click</string>
+    <string name="app_strict_click_summary">Only open app when clicking directly on text</string>
     <string name="contacts_menu">Contacts Menu</string>
     <string name="permission_denied">Permission Denied</string>
     <string name="internet_search">Web Search Button</string>
@@ -221,8 +233,8 @@
     >created by Otto, maintained by Thomas Boom</string>
     <string name="source_code">Source Code</string>
     <string name="codeberg">Codeberg</string>
-    <string name="github">GitHub</string>
-    <string name="view_github">View this project on GitHub</string>
+    <string name="github">Codeberg</string>
+    <string name="view_github">View this project on Codeberg</string>
     <string name="install_fdroid">Install on F-Droid</string>
     <string name="install_izzy">Install on IzzyOnDroid</string>
     <string name="install_play">Install on Google Play</string>

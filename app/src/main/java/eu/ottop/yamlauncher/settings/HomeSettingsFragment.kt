@@ -1,12 +1,17 @@
 package eu.ottop.yamlauncher.settings
 
 import android.Manifest
+import android.app.Activity
 import android.os.Bundle
+import android.view.View
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.SwitchPreference
 import eu.ottop.yamlauncher.R
 import eu.ottop.yamlauncher.tasks.NotificationListener
+import eu.ottop.yamlauncher.utils.CurboxApiClient
 import eu.ottop.yamlauncher.utils.PermissionUtils
 import eu.ottop.yamlauncher.utils.UIUtils
 
@@ -29,6 +34,14 @@ class HomeSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
     private var clockApp: Preference? = null
     private var dateApp: Preference? = null
     private var notificationDotsPref: SwitchPreference? = null
+    private var screenTimePref: SwitchPreference? = null
+    private var weatherAppPref: Preference? = null
+
+    private val curboxPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            findPreference<SwitchPreference>("screenTimeEnabled")?.isChecked =
+                result.resultCode == Activity.RESULT_OK
+        }
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         setPreferencesFromResource(R.xml.home_preferences, rootKey)
@@ -47,6 +60,32 @@ class HomeSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
         doubleTapActionPref = findPreference("doubleTapAction")
         doubleTapAppPref = findPreference("doubleTapSwipeApp")
         notificationDotsPref = findPreference("notificationDots")
+        screenTimePref = findPreference("screenTimeEnabled")
+        weatherAppPref = findPreference("weatherSwipeApp")
+
+        weatherAppPref?.onPreferenceClickListener =
+            Preference.OnPreferenceClickListener {
+                uiUtils.switchFragment(requireActivity(), GestureAppsFragment.newInstance("weather"))
+                true
+            }
+
+        screenTimePref?.onPreferenceChangeListener =
+            Preference.OnPreferenceChangeListener { _, newValue ->
+                val enabled = newValue as? Boolean ?: return@OnPreferenceChangeListener false
+                if (!enabled) return@OnPreferenceChangeListener true
+
+                val permissionIntent = CurboxApiClient.createPermissionIntent(requireContext())
+                if (permissionIntent == null) {
+                    Toast.makeText(requireContext(), R.string.curbox_not_installed, Toast.LENGTH_LONG).show()
+                } else {
+                    try {
+                        curboxPermissionLauncher.launch(permissionIntent)
+                    } catch (_: Exception) {
+                        Toast.makeText(requireContext(), R.string.curbox_not_installed, Toast.LENGTH_LONG).show()
+                    }
+                }
+                false
+            }
 
         // Location preference logic
         if (gpsLocationPref != null && manualLocationPref != null) {
@@ -55,11 +94,12 @@ class HomeSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
 
             gpsLocationPref?.onPreferenceChangeListener =
                 Preference.OnPreferenceChangeListener { _, newValue ->
-                    if (newValue as Boolean && !permissionUtils.hasPermission(requireContext(), Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                    val enabled = newValue as? Boolean ?: return@OnPreferenceChangeListener false
+                    if (enabled && !permissionUtils.hasPermission(requireContext(), Manifest.permission.ACCESS_COARSE_LOCATION)) {
                         (requireActivity() as SettingsActivity).requestLocationPermission()
                         return@OnPreferenceChangeListener false
                     } else {
-                        manualLocationPref?.isEnabled = !newValue
+                        manualLocationPref?.isEnabled = !enabled
                         return@OnPreferenceChangeListener true
                     }
                 }
@@ -74,13 +114,13 @@ class HomeSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
         // Gesture app selection listeners
         leftSwipePref?.onPreferenceClickListener =
             Preference.OnPreferenceClickListener {
-                uiUtils.switchFragment(requireActivity(), GestureAppsFragment("left"))
+                uiUtils.switchFragment(requireActivity(), GestureAppsFragment.newInstance("left"))
                 true
             }
 
         rightSwipePref?.onPreferenceClickListener =
             Preference.OnPreferenceClickListener {
-                uiUtils.switchFragment(requireActivity(), GestureAppsFragment("right"))
+                uiUtils.switchFragment(requireActivity(), GestureAppsFragment.newInstance("right"))
                 true
             }
 
@@ -88,38 +128,41 @@ class HomeSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
         doubleTapTogglePref?.onPreferenceChangeListener =
             Preference.OnPreferenceChangeListener { _, newValue ->
                 val launchesApp = sharedPreferenceManager.getDoubleTapAction() == "app"
-                doubleTapAppPref?.isEnabled = (newValue as Boolean) && launchesApp
+                val enabled = newValue as? Boolean ?: return@OnPreferenceChangeListener false
+                doubleTapAppPref?.isEnabled = enabled && launchesApp
                 true
             }
 
         doubleTapActionPref?.onPreferenceChangeListener =
             Preference.OnPreferenceChangeListener { _, newValue ->
-                doubleTapAppPref?.isEnabled = (doubleTapTogglePref?.isChecked == true) && (newValue as String == "app")
+                val action = newValue as? String ?: return@OnPreferenceChangeListener false
+                doubleTapAppPref?.isEnabled = (doubleTapTogglePref?.isChecked == true) && action == "app"
                 true
             }
 
         doubleTapAppPref?.onPreferenceClickListener =
             Preference.OnPreferenceClickListener {
-                uiUtils.switchFragment(requireActivity(), GestureAppsFragment("doubleTap"))
+                uiUtils.switchFragment(requireActivity(), GestureAppsFragment.newInstance("doubleTap"))
                 true
             }
 
         clockApp?.onPreferenceClickListener =
             Preference.OnPreferenceClickListener {
-                uiUtils.switchFragment(requireActivity(), GestureAppsFragment("clock"))
+                uiUtils.switchFragment(requireActivity(), GestureAppsFragment.newInstance("clock"))
                 true
             }
 
         dateApp?.onPreferenceClickListener =
             Preference.OnPreferenceClickListener {
-                uiUtils.switchFragment(requireActivity(), GestureAppsFragment("date"))
+                uiUtils.switchFragment(requireActivity(), GestureAppsFragment.newInstance("date"))
                 true
             }
 
         // Notification dots permission handling
         notificationDotsPref?.onPreferenceChangeListener =
             Preference.OnPreferenceChangeListener { _, newValue ->
-                if (newValue as Boolean && !NotificationListener.isEnabled(requireContext())) {
+                val enabled = newValue as? Boolean ?: return@OnPreferenceChangeListener false
+                if (enabled && !NotificationListener.isEnabled(requireContext())) {
                     NotificationListener.requestPermission(requireContext())
                     false
                 } else {
@@ -128,6 +171,12 @@ class HomeSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
             }
 
         updateDoubleTapAppPreferenceState()
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        val uiUtils = UIUtils(requireContext())
+        uiUtils.setSettingsTextColors(view)
     }
 
     override fun onResume() {
@@ -139,6 +188,7 @@ class HomeSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
         leftSwipePref?.summary = sharedPreferenceManager.getGestureName("left")
         rightSwipePref?.summary = sharedPreferenceManager.getGestureName("right")
         doubleTapAppPref?.summary = sharedPreferenceManager.getGestureName("doubleTap")
+        weatherAppPref?.summary = sharedPreferenceManager.getGestureName("weather")
 
         updateDoubleTapAppPreferenceState()
     }

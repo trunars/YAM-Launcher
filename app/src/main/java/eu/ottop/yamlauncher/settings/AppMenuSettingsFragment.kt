@@ -2,6 +2,7 @@ package eu.ottop.yamlauncher.settings
 
 import android.Manifest
 import android.os.Bundle
+import android.view.View
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.SwitchPreference
@@ -39,7 +40,8 @@ class AppMenuSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
         // Contacts permission handling
         contactPref?.onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, newValue ->
 
-            if (newValue as Boolean && !permissionUtils.hasPermission(requireContext(), Manifest.permission.READ_CONTACTS)) {
+            val enabled = newValue as? Boolean ?: return@OnPreferenceChangeListener false
+            if (enabled && !permissionUtils.hasPermission(requireContext(), Manifest.permission.READ_CONTACTS)) {
                     (requireActivity() as SettingsActivity).requestContactsPermission()
                     return@OnPreferenceChangeListener false
                 } else {
@@ -60,14 +62,14 @@ class AppMenuSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
             updateWebSearchSummary(searchEnabledPref?.isChecked == true, autoLaunchPref?.isChecked == true)
 
             webSearchPref?.onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, newValue ->
-                val enabled = newValue as Boolean
+                val enabled = newValue as? Boolean ?: return@OnPreferenceChangeListener false
                 autoLaunchPref?.isEnabled = !enabled
                 updateAutoLaunchSummary(enabled)
                 updateWebSearchSummary(searchEnabledPref?.isChecked == true, autoLaunchPref?.isChecked == true)
                 return@OnPreferenceChangeListener true
             }
             autoLaunchPref?.onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, newValue ->
-                val enabled = newValue as Boolean
+                val enabled = newValue as? Boolean ?: return@OnPreferenceChangeListener false
                 webSearchPref?.isEnabled = !enabled
                 updateAutoLaunchSummary(webSearchPref?.isChecked == true)
                 updateWebSearchSummary(searchEnabledPref?.isChecked == true, enabled)
@@ -77,7 +79,7 @@ class AppMenuSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
 
         // Update web search summary based on search enabled state
         searchEnabledPref?.onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, newValue ->
-            val enabled = newValue as Boolean
+            val enabled = newValue as? Boolean ?: return@OnPreferenceChangeListener false
             updateWebSearchSummary(enabled, autoLaunchPref?.isChecked == true)
             return@OnPreferenceChangeListener true
         }
@@ -87,6 +89,12 @@ class AppMenuSettingsFragment : PreferenceFragmentCompat(), TitleProvider {
             Preference.OnPreferenceClickListener {
                 uiUtils.switchFragment(requireActivity(), ContextMenuSettingsFragment())
                 true }
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        val uiUtils = UIUtils(requireContext())
+        uiUtils.setSettingsTextColors(view)
     }
 
     override fun getTitle(): String {

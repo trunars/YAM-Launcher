@@ -1,14 +1,16 @@
 package eu.ottop.yamlauncher
 
 import android.annotation.SuppressLint
-import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
 import android.graphics.BlendMode
 import android.graphics.BlendModeColorFilter
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.os.UserHandle
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -95,12 +97,13 @@ class AppMenuAdapter(
     private var cachedAlignment: String? = sharedPreferenceManager.getAppAlignment()
     private var cachedSize: String? = sharedPreferenceManager.getAppSize()
     private var cachedSpacing: Int? = sharedPreferenceManager.getAppSpacing()
+    private var cachedStrictClick: Boolean = sharedPreferenceManager.isAppStrictClickEnabled()
     private var cachedTypeface: Typeface? = uiUtils.resolveTypeface()
 
-    private val drawableEmpty = ResourcesCompat.getDrawable(activity.resources, R.drawable.ic_empty, null)
-    private val drawablePinFilled = ResourcesCompat.getDrawable(activity.resources, R.drawable.keep_filled_15px, null)
-    private val drawablePin = ResourcesCompat.getDrawable(activity.resources, R.drawable.keep_15px, null)
-    private val drawableWork = ResourcesCompat.getDrawable(activity.resources, R.drawable.ic_work_app, null)
+    private val drawableEmpty: Drawable? = ResourcesCompat.getDrawable(activity.resources, R.drawable.ic_empty, null)
+    private val drawablePinFilled: Drawable? = ResourcesCompat.getDrawable(activity.resources, R.drawable.keep_filled_15px, null)
+    private val drawablePin: Drawable? = ResourcesCompat.getDrawable(activity.resources, R.drawable.keep_15px, null)
+    private val drawableWork: Drawable? = ResourcesCompat.getDrawable(activity.resources, R.drawable.ic_work_app, null)
 
     fun onPreferencesChanged() {
         cachedTextColor = sharedPreferenceManager.getTextColor()
@@ -109,6 +112,7 @@ class AppMenuAdapter(
         cachedAlignment = sharedPreferenceManager.getAppAlignment()
         cachedSize = sharedPreferenceManager.getAppSize()
         cachedSpacing = sharedPreferenceManager.getAppSpacing()
+        cachedStrictClick = sharedPreferenceManager.isAppStrictClickEnabled()
         cachedTypeface = uiUtils.resolveTypeface()
         notifyDataSetChanged()
     }
@@ -158,10 +162,29 @@ class AppMenuAdapter(
         val editText: TextInputEditText = editView.findViewById(R.id.appNameEdit)
 
         init {
+            // Strict click mode: only trigger click when touching actual text bounds
+            textView.setOnTouchListener { _, event ->
+                if (!cachedStrictClick || shortcutTextView != null || event.action != MotionEvent.ACTION_UP) {
+                    return@setOnTouchListener false
+                }
+                val layout = textView.layout ?: return@setOnTouchListener false
+                val line = layout.getLineForVertical(event.y.toInt())
+                val lineBounds = Rect()
+                layout.getLineBounds(line, lineBounds)
+                val compoundPaddingLeft = textView.compoundPaddingLeft
+                val touchX = event.x.toInt() - compoundPaddingLeft
+                val touchY = event.y.toInt()
+                if (touchX < lineBounds.left || touchX > lineBounds.right ||
+                    touchY < lineBounds.top || touchY > lineBounds.bottom) {
+                    return@setOnTouchListener true
+                }
+                false
+            }
+
             // Single tap behavior depends on mode
             textView.setOnClickListener {
                 val position = bindingAdapterPosition
-                if (position == RecyclerView.NO_POSITION || position >= apps.size) {
+                if (position < 0 || position >= apps.size) {
                     return@setOnClickListener
                 }
                 val entry = apps[position]
@@ -180,7 +203,7 @@ class AppMenuAdapter(
             // Long press opens action menu or assigns shortcut
             textView.setOnLongClickListener {
                 val position = bindingAdapterPosition
-                if (position == RecyclerView.NO_POSITION || position >= apps.size) {
+                if (position < 0 || position >= apps.size) {
                     return@setOnLongClickListener true
                 }
 
@@ -191,7 +214,6 @@ class AppMenuAdapter(
                 val localShortcut = shortcutTextView
                 if (localShortcut != null) {
                     shortcutListener.onShortcut(app, entry.second, textView, entry.third, localShortcut, shortcutIndex)
-                    return@setOnLongClickListener true
                 } else {
                     // Normal mode: show action menu
                     itemLongClickListener.onItemLongClick(
@@ -199,8 +221,18 @@ class AppMenuAdapter(
                         entry.second,
                         entry.third
                     )
-                    return@setOnLongClickListener true
                 }
+                true
+            }
+
+            // Accessibility actions are stable across the holder lifetime; add them once.
+            ViewCompat.addAccessibilityAction(textView, activity.getString(R.string.close_app_menu)) { _, _ ->
+                activity.backToHome()
+                true
+            }
+            ViewCompat.addAccessibilityAction(textView, activity.getString(R.string.switch_to_contacts)) { _, _ ->
+                activity.switchMenus()
+                true
             }
         }
     }
@@ -217,39 +249,31 @@ class AppMenuAdapter(
 
     override fun onBindViewHolder(holder: AppViewHolder, position: Int) {
         holder.editView.visibility = View.INVISIBLE
-        if (position >= apps.size) {
+        if (position < 0 || position >= apps.size) {
             return
         }
         val app = apps[position]
+        val appComponent = app.first.componentName.flattenToString()
+        val isPinned = sharedPreferenceManager.isAppPinned(appComponent, app.third)
 
-        // Show pin icon for pinned apps
-        if (sharedPreferenceManager.isAppPinned(app.first.componentName.flattenToString(), app.third)) {
-            if (app.third != 0) {
-                // Pinned work profile app
-                holder.textView.setCompoundDrawablesWithIntrinsicBounds(drawablePinFilled, null, drawableEmpty, null)
-            }
-            else {
-                // Pinned personal profile app
-                holder.textView.setCompoundDrawablesWithIntrinsicBounds(drawablePin, null, drawableEmpty, null)
-            }
-            holder.textView.compoundDrawables.getOrNull(0)?.colorFilter = BlendModeColorFilter(cachedTextColor, BlendMode.SRC_ATOP)
-        }
-        // Show work profile icon for non-pinned work apps
-        else if (app.third != 0) {
-            holder.textView.setCompoundDrawablesWithIntrinsicBounds(drawableWork, null, drawableEmpty, null)
-            holder.textView.compoundDrawables.getOrNull(0)?.colorFilter =
-                BlendModeColorFilter(cachedTextColor, BlendMode.SRC_ATOP)
-        }
-        // Empty drawable for personal profile non-pinned apps
-        else {
-            holder.textView.setCompoundDrawablesWithIntrinsicBounds(drawableEmpty, null, drawableEmpty, null)
-        }
+        // mutate() each drawable to avoid cross-item colorFilter leakage since
+        // ResourcesCompat.getDrawable returns shared instances.
+        val tint = BlendModeColorFilter(cachedTextColor, BlendMode.SRC_ATOP)
+        val leftDrawable = when {
+            isPinned && app.third != 0 -> drawablePinFilled
+            isPinned -> drawablePin
+            app.third != 0 -> drawableWork
+            else -> drawableEmpty
+        }?.mutate()?.apply { colorFilter = tint }
+
+        holder.textView.setCompoundDrawablesWithIntrinsicBounds(leftDrawable, null, drawableEmpty, null)
 
         // Apply styling from preferences
         uiUtils.setAppAlignment(holder.textView, cachedAlignment, holder.editText)
         uiUtils.setAppSize(holder.textView, cachedSize, holder.editText)
         uiUtils.setItemSpacing(holder.textView, cachedSpacing)
         uiUtils.setTextFont(holder.listItem, cachedTypeface)
+
         holder.textView.setTextColor(cachedTextColor)
         if (cachedTextShadowEnabled) {
             holder.textView.setShadowLayer(4f, 2f, 2f, android.graphics.Color.BLACK)
@@ -257,40 +281,20 @@ class AppMenuAdapter(
             holder.textView.setShadowLayer(0f, 0f, 0f, android.graphics.Color.TRANSPARENT)
         }
 
-        // Check if app is still installed (treats archived apps as installed)
-        val isAppInstalled = appUtils.isAppInstalled(
-            app.first.applicationInfo.packageName,
-            app.third
-        )
-
         // Set app name or removal placeholder
-        if (isAppInstalled) {
-            holder.textView.text = sharedPreferenceManager.getAppName(
-                app.first.componentName.flattenToString(),
+        if (appUtils.isAppInstalled(app.first.applicationInfo.packageName, app.third)) {
+            val displayName = sharedPreferenceManager.getAppName(
+                appComponent,
                 app.third,
                 AppNameResolver.resolveBaseLabel(activity, app.first)
             )
-            // Pre-fill edit text for rename mode
-            holder.editText.setText(holder.textView.text)
-        }
-        else {
+            holder.textView.text = displayName
+            holder.editText.setText(displayName)
+        } else {
             holder.textView.text = activity.getString(R.string.removing)
         }
 
         holder.textView.visibility = View.VISIBLE
-
-        // Accessibility actions
-        ViewCompat.addAccessibilityAction(holder.textView, activity.getString(R.string.close_app_menu)) { _, _ ->
-            activity.backToHome()
-            true
-        }
-
-        if (cachedContactsEnabled) {
-            ViewCompat.addAccessibilityAction(holder.textView, activity.getString(R.string.switch_to_contacts)) { _, _ ->
-                activity.switchMenus()
-                true
-            }
-        }
     }
 
     override fun getItemCount(): Int {

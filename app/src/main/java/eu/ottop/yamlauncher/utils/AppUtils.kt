@@ -3,6 +3,7 @@ package eu.ottop.yamlauncher.utils
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.view.ContextThemeWrapper
 import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
@@ -25,6 +26,10 @@ class AppUtils(private val context: Context, private val launcherApps: LauncherA
     private val sharedPreferenceManager = SharedPreferenceManager(context)
     private val logger = Logger.getInstance(context)
 
+    // Cache the installed-state check to avoid repeated LauncherApps calls
+    // during list binding; cleared on the next getInstalledApps() refresh.
+    private val installedCache = HashMap<Pair<String, Int>, Boolean>()
+
     /**
      * Gets list of installed launchable apps.
      * Includes apps from all user profiles (personal and work).
@@ -37,18 +42,17 @@ class AppUtils(private val context: Context, private val launcherApps: LauncherA
     suspend fun getInstalledApps(showApps: Boolean = false): List<Triple<LauncherActivityInfo, UserHandle, Int>> {
         val allApps = mutableListOf<Triple<LauncherActivityInfo, UserHandle, Int>>()
         var sortedApps = listOf<Triple<LauncherActivityInfo, UserHandle, Int>>()
+        installedCache.clear()
         withContext(Dispatchers.Default) {
             // Iterate through all user profiles (normal and work)
             for (i in launcherApps.profiles.indices) {
                 launcherApps.getActivityList(null, launcherApps.profiles[i]).forEach { app ->
+                    val component = app.componentName.flattenToString()
                     // Include app if not hidden OR if showing hidden apps for shortcut selection
                     // Also exclude the launcher itself from the list
-                    if ((!sharedPreferenceManager.isAppHidden(
-                            app.componentName.flattenToString(),
-                            i
-                        ) or showApps)&& app.applicationInfo.packageName != context.applicationInfo.packageName
+                    if ((!sharedPreferenceManager.isAppHidden(component, i) || showApps) &&
+                        app.applicationInfo.packageName != context.applicationInfo.packageName
                     ) {
-                        // Store app info with profile index (i) to identify personal vs work profile
                         allApps.add(Triple(app, launcherApps.profiles[i], i))
                     }
                 }
@@ -60,17 +64,15 @@ class AppUtils(private val context: Context, private val launcherApps: LauncherA
                     // Invert pinned status so pinned apps come first
                     !sharedPreferenceManager.isAppPinned(it.first.componentName.flattenToString(), it.third)
                 }.thenBy {
-                // Then sort alphabetically (case-insensitive)
-                sharedPreferenceManager.getAppName(
-                    it.first.componentName.flattenToString(),
-                    it.third,
-                    AppNameResolver.resolveBaseLabel(context, it.first)
-                ).toString().lowercase()
+                    sharedPreferenceManager.getAppName(
+                        it.first.componentName.flattenToString(),
+                        it.third,
+                        AppNameResolver.resolveBaseLabel(context, it.first)
+                    ).toString().lowercase()
                 }
             )
         }
         return sortedApps
-
     }
 
     /**
@@ -84,23 +86,23 @@ class AppUtils(private val context: Context, private val launcherApps: LauncherA
         val allApps = mutableListOf<Triple<LauncherActivityInfo, UserHandle, Int>>()
         var sortedApps = listOf<Triple<LauncherActivityInfo, UserHandle, Int>>()
         withContext(Dispatchers.Default) {
-        for (i in launcherApps.profiles.indices) {
-            launcherApps.getActivityList(null, launcherApps.profiles[i]).forEach { app ->
-                // Only include apps that are marked as hidden
-                if (sharedPreferenceManager.isAppHidden(app.componentName.flattenToString(), i)) {
-                    allApps.add(Triple(app, launcherApps.profiles[i], i))
+            for (i in launcherApps.profiles.indices) {
+                launcherApps.getActivityList(null, launcherApps.profiles[i]).forEach { app ->
+                    // Only include apps that are marked as hidden
+                    if (sharedPreferenceManager.isAppHidden(app.componentName.flattenToString(), i)) {
+                        allApps.add(Triple(app, launcherApps.profiles[i], i))
+                    }
                 }
             }
-        }
 
-        // Sort hidden apps alphabetically
-        sortedApps = allApps.sortedBy {
-        sharedPreferenceManager.getAppName(
-            it.first.componentName.flattenToString(),
-            it.third,
-            AppNameResolver.resolveBaseLabel(context, it.first)
-        ).toString().lowercase()
-        }
+            // Sort hidden apps alphabetically
+            sortedApps = allApps.sortedBy {
+                sharedPreferenceManager.getAppName(
+                    it.first.componentName.flattenToString(),
+                    it.third,
+                    AppNameResolver.resolveBaseLabel(context, it.first)
+                ).toString().lowercase()
+            }
         }
         return sortedApps
     }
@@ -108,14 +110,23 @@ class AppUtils(private val context: Context, private val launcherApps: LauncherA
     /**
      * Checks whether a package is still installed and launchable in the given profile.
      * Treats archived apps (Android 15+) as installed since their launch stub remains.
+     * Results are cached for the current binding pass to avoid repeated PackageManager
+     * lookups; [getInstalledApps] invalidates the cache.
      */
     fun isAppInstalled(packageName: String, profile: Int): Boolean {
-        return try {
-            if (profile !in launcherApps.profiles.indices) return false
-            launcherApps.getActivityList(packageName, launcherApps.profiles[profile]).isNotEmpty()
+        val key = packageName to profile
+        installedCache[key]?.let { return it }
+        val installed = try {
+            if (profile !in launcherApps.profiles.indices) {
+                false
+            } else {
+                launcherApps.getActivityList(packageName, launcherApps.profiles[profile]).isNotEmpty()
+            }
         } catch (_: Exception) {
             false
         }
+        installedCache[key] = installed
+        return installed
     }
 
     /**
@@ -131,6 +142,21 @@ class AppUtils(private val context: Context, private val launcherApps: LauncherA
             launcherApps.startMainActivity(componentName, userHandle, null, null)
             logger.i("AppUtils", "Launched app: ${componentName.packageName}")
             true
+        } catch (e: SecurityException) {
+            try {
+                val intent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                    component = componentName
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(intent)
+                logger.i("AppUtils", "Launched app via Intent fallback: ${componentName.packageName}")
+                true
+            } catch (e2: Exception) {
+                logger.e("AppUtils", "Failed to launch app via Intent fallback: ${componentName.packageName}", e2)
+                showLaunchError()
+                false
+            }
         } catch (e: Exception) {
             logger.e("AppUtils", "Failed to launch app: ${componentName.packageName}", e)
             showLaunchError()
